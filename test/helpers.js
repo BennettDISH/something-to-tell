@@ -197,6 +197,32 @@ export async function startOpenAI() {
   return { ...server, calls, waiting: () => held.length, release: () => held.splice(0).forEach((reply) => reply()) };
 }
 
+// A comparison run answers 202 at once and goes on in the background (routes/secrets.js). These
+// follow it the way the room admin's page does. `as` is a signed-in request function, either
+// kit's: what it answers may carry the parsed body in `body` or in `json`.
+const compareUrl = (groupId) => `/api/secrets/group/${groupId}/compare`;
+
+/** Ask after the room's run until it is no longer running; answers the run as last read. */
+export async function runEnded(as, groupId, { timeoutMs = 60000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const res = await as('GET', compareUrl(groupId));
+    if (res.status !== 200) throw new Error(`following the run: ${res.status}`);
+    const { run } = res.json ?? res.body;
+    if (run?.status !== 'running') return run;
+    if (Date.now() > deadline) throw new Error('the comparison run did not end');
+    await sleep(25);
+  }
+}
+
+/** Start a run and wait for it: { status: 202, start, body: the finished run }, or the start's
+ *  own answer when it didn't start (403, 409, 400...). */
+export async function compareAndWait(as, groupId) {
+  const start = await as('POST', compareUrl(groupId));
+  if (start.status !== 202) return start;
+  return { status: start.status, start, body: await runEnded(as, groupId) };
+}
+
 /** Start Postgres, the stand-ins and the app. Returns helpers and stop(). Pass `db` (from
  *  startPostgres) to boot against an existing database; stop() then leaves it running.
  *  `env` overrides the server's environment (an empty string unsets a variable). */

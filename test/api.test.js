@@ -5,7 +5,7 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import jwt from 'jsonwebtoken';
-import { startApp } from './helpers.js';
+import { startApp, compareAndWait } from './helpers.js';
 
 const isCiphertext = (v) => typeof v === 'string' && v.startsWith('enc:v1:');
 
@@ -195,11 +195,13 @@ describe('comparison and opened vaults', () => {
     }
 
     app.openai.calls.length = 0;
-    const run = await admin.as('POST', `/api/secrets/group/${group.id}/compare`);
-    assert.equal(run.status, 200);
+    const run = await compareAndWait(admin.as, group.id);
+    assert.equal(run.status, 202);
+    assert.equal(run.body.status, 'done');
     assert.equal(run.body.compared, 3);
     assert.equal(run.body.matches.length, 1);
-    assert.equal(run.body.results.length, 3);
+    assert.equal(run.body.pairs, 3);
+    assert.equal(run.body.done, 3);
     assert.ok(app.openai.calls.length >= 3);
     assert.ok(app.openai.calls.every((c) => c.authorization === 'Bearer sk-room-admin'), "the room admin's decrypted key is used");
     assert.equal(app.openai.calls.filter((c) => c.kind === 'decoys').length, 2);

@@ -2,7 +2,7 @@
 // opened vault and a room someone has left send back. Same kit as api.test.js.
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { startApp } from './helpers.js';
+import { startApp, compareAndWait } from './helpers.js';
 
 let app;
 before(async () => { app = await startApp(); });
@@ -27,19 +27,20 @@ async function room(deniability, texts) {
     admin,
     group,
     members,
-    compare: () => admin.as('POST', `/api/secrets/group/${group.id}/compare`),
+    // Starts a run and waits for it to end: { status: 202, body: the finished run }.
+    compare: () => compareAndWait(admin.as, group.id),
     view: (who) => who.as('GET', `/api/secrets/group/${group.id}`),
   };
 }
 
 describe('comparison runs', () => {
-  it("the run's response doesn't hand the room admin other members' secrets", async () => {
+  it("the run doesn't hand the room admin other members' secrets, at its start or as they follow it", async () => {
     const texts = ['My alpha secret is that I cheated on the bar exam', 'An alpha confession: I read my sister\'s diary'];
     const r = await room(2, texts);
     const run = await r.compare();
-    assert.equal(run.status, 200);
+    assert.equal(run.status, 202);
     assert.equal(run.body.matches.length, 1, 'the UI still gets a match count');
-    const body = JSON.stringify(run.body);
+    const body = JSON.stringify([run.start.body, run.body]);
     for (const t of texts) assert.ok(!body.includes(t), `"${t}" is in the room admin's response`);
   });
 
@@ -48,7 +49,7 @@ describe('comparison runs', () => {
     const text = 'Quietly garbled: I still love my ex';
     const r = await room(0, [text, 'I hate cilantro']);
     const run = await r.compare();
-    assert.equal(run.status, 200);
+    assert.equal(run.status, 202);
     assert.equal(run.body.errors, 1);
     assert.match(app.log(), /AI comparison failed/);
     assert.ok(!app.log().includes(text.slice(0, 10)), 'the log quotes the secret');
@@ -64,7 +65,7 @@ describe('leaving a room', () => {
 
     assert.equal(Number((await r.view(r.admin)).body.submittedStats.submitted_count), 2);
     const run = await r.compare();
-    assert.equal(run.status, 200);
+    assert.equal(run.status, 202);
     assert.equal(run.body.compared, 2);
     assert.equal(run.body.matches.length, 0);
 
@@ -90,7 +91,7 @@ describe("a room admin's rules", () => {
     assert.equal((await r.admin.as('PUT', `/api/groups/${r.group.id}`, { ai_prompt: rule, room_config: rules })).status, 200);
 
     const run = await r.compare();
-    assert.equal(run.status, 200);
+    assert.equal(run.status, 202);
     assert.equal(run.body.matches.length, 1);
     assert.deepEqual(leaked(run.body, texts), [], "the run's response");
 
@@ -136,7 +137,7 @@ describe('opened vaults', () => {
   it('a vault without decoys still shows the full reasoning, since both secrets are shown anyway', async () => {
     const texts = ['I named my goldfish alpha', 'My alpha cat bites everyone'];
     const r = await room(0, texts);
-    assert.equal((await r.compare()).status, 200);
+    assert.equal((await r.compare()).status, 202);
     for (const who of r.members) {
       const [m] = (await r.view(who)).body.matches;
       assert.deepEqual([m.obfuscated_a, m.obfuscated_b].flat().sort(), [...texts].sort());
@@ -160,7 +161,7 @@ describe('opened vaults', () => {
     const texts = ['nodecoys: my alpha gerbil bit the vet', 'nodecoys: an alpha goose chased me'];
     const r = await room(2, texts);
     const run = await r.compare();
-    assert.equal(run.status, 200);
+    assert.equal(run.status, 202);
     assert.equal(run.body.matches.length, 0);
     assert.equal(run.body.errors, 1);
     for (const who of r.members) {
@@ -184,7 +185,8 @@ describe('withdrawing while a run is going', () => {
     await withdraw(r, r.members[0]);
     app.openai.release();
     const res = await run;
-    assert.equal(res.status, 200);
+    assert.equal(res.status, 202);
+    assert.equal(res.body.status, 'done');
     assert.equal(res.body.matches.length, 0);
     const { rows } = await app.db.query('SELECT COUNT(*)::int AS n FROM vault_matches WHERE group_id = $1', [r.group.id]);
     assert.equal(rows[0].n, 0, 'no vault opened');
@@ -203,7 +205,7 @@ describe('withdrawing while a run is going', () => {
     assert.deepEqual((await r.view(r.members[0])).body.secrets.map((s) => s.status), ['sealed']);
   });
 
-  it('a deleted secret is not revealed, and the run still answers 200', async () => {
+  it('a deleted secret is not revealed, and the run still ends as done', async () => {
     await withdrawMidRun(async (r, ann) => {
       const id = (await r.view(ann)).body.secrets[0].id;
       assert.equal((await ann.as('DELETE', `/api/secrets/${id}`)).status, 200);

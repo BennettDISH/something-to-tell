@@ -202,25 +202,31 @@ router.patch('/:id/unsubmit', authenticate, async (req, res) => {
   }
 });
 
-// One comparison run per room at a time. A second click or tab used to start a parallel
-// run that repeated every AI call on the room admin's key and, when both found the same
-// match, logged a permanent "analysis failed" entry next to it. In-process only: fine
-// while the app runs as one instance.
+// A comparison run is one AI call per pair of submitted secrets, half a second apart: ten
+// members with ten secrets each is 4,500 calls, far longer than a request can stay open. So
+// POST /group/:groupId/compare checks what it can at once and answers 202, the run goes on in
+// the background, and the room admin's page follows it on GET /group/:groupId/compare.
+//
+// One run per room at a time. A second click or tab used to start a parallel run that
+// repeated every AI call on the room admin's key and, when both found the same match, logged
+// a permanent "analysis failed" entry next to it. In-process only, like the run the page
+// follows: fine while the app runs as one instance. A restart ends a run partway; what it
+// wrote is kept, and the next run compares the pairs it didn't get to.
 const roomsComparing = new Set();
-function oneRunPerRoom(handler) {
-  return async (req, res) => {
-    const room = String(req.params.groupId);
-    if (roomsComparing.has(room)) {
-      return res.status(409).json({ error: 'A comparison is already running in this room' });
-    }
-    roomsComparing.add(room);
-    try {
-      await handler(req, res);
-    } finally {
-      roomsComparing.delete(room);
-    }
-  };
-}
+const latestRun = new Map(); // room id -> the room's latest run, as its admin's page reads it
+
+// Counts and vault ids only. The room admin who runs it is usually not one of a pair: no
+// content, reasoning or decoy lists. The two members read their vault from GET /group/:groupId.
+const runView = (run) => run && {
+  status: run.status, // 'running', 'done', or 'failed' (stopped partway by an error of ours)
+  compared: run.compared, // readable submitted secrets
+  pairs: run.pairs, // cross-member pairs among them
+  done: run.done, // pairs gone through so far, skipped ones included
+  matches: run.matches.map((id) => ({ id })),
+  errors: run.errors, // pairs the AI failed on, logged as failed and retried next run
+  started_at: run.startedAt,
+  finished_at: run.finishedAt,
+};
 
 // Both secrets of a pair ($1, $2) are still in the run: submitted (or matched earlier in this
 // same run, which goes on comparing them with the rest), and their owners still in room $3.
@@ -277,8 +283,10 @@ async function recordPair(groupId, a, b, outcome) {
   }
 }
 
-// Only the room's admin runs a comparison. Asked before the one-run guard, so that nobody else
-// can take a room's turn from its admin for a moment, or learn from a 409 that a run is going.
+// Only the room's admin runs a comparison or follows one. Asked before the one-run guard, so
+// that nobody else can take a room's turn from its admin for a moment, or learn from a 409
+// that a run is going. `req.groupId` is the room's id as stored, so "07" and "7" are one room
+// to the guard.
 async function requireRoomAdmin(req, res, next) {
   try {
     const { rows: membership } = await pool.query(
@@ -286,17 +294,28 @@ async function requireRoomAdmin(req, res, next) {
       [req.params.groupId, req.user.central_user_id]
     );
     if (!membership[0]) return res.status(403).json({ error: 'Only the group admin can trigger comparison' });
+    req.groupId = membership[0].group_id;
     next();
   } catch (err) {
     serverError(req, res, err);
   }
 }
 
-// Admin: trigger AI comparison on all submitted secrets in a group
-router.post('/group/:groupId/compare', authenticate, requireEncryption, requireRoomAdmin, oneRunPerRoom(async (req, res) => {
-  try {
-    const { groupId } = req.params;
+// The room's latest run since the server started, for its admin's page: { run } or { run: null }.
+router.get('/group/:groupId/compare', authenticate, requireRoomAdmin, (req, res) => {
+  res.json({ run: runView(latestRun.get(String(req.groupId))) || null });
+});
 
+// Admin: start an AI comparison of all submitted secrets in a group. 202 { run } once it's going.
+router.post('/group/:groupId/compare', authenticate, requireEncryption, requireRoomAdmin, async (req, res) => {
+  const groupId = req.groupId;
+  const room = String(groupId);
+  if (roomsComparing.has(room)) {
+    return res.status(409).json({ error: 'A comparison is already running in this room' });
+  }
+  roomsComparing.add(room);
+  let started = false;
+  try {
     // Get current room admin AI config
     const aiConfig = await getUserAiConfig(req.user.central_user_id);
     if (!aiConfig) return res.status(400).json({ error: 'Set up your AI provider in settings first' });
@@ -329,6 +348,32 @@ router.post('/group/:groupId/compare', authenticate, requireEncryption, requireR
       });
     }
 
+    const pairs = [];
+    for (let i = 0; i < submitted.length; i++) {
+      for (let j = i + 1; j < submitted.length; j++) {
+        if (submitted[i].central_user_id !== submitted[j].central_user_id) pairs.push([submitted[i], submitted[j]]);
+      }
+    }
+    const run = {
+      status: 'running', compared: submitted.length, pairs: pairs.length, done: 0, matches: [], errors: 0,
+      startedAt: new Date().toISOString(), finishedAt: null,
+    };
+    latestRun.set(room, run);
+    started = true;
+    // Never rejects: an error ends the run as 'failed', logged. The room is free again after.
+    runPairs(run, { groupId, group, aiConfig, pairs }).finally(() => roomsComparing.delete(room));
+    res.status(202).json({ run: runView(run) });
+  } catch (err) {
+    serverError(req, res, err);
+  } finally {
+    if (!started) roomsComparing.delete(room);
+  }
+});
+
+// The run itself, after the route has answered. `run` is the object the room admin's page
+// reads, updated as each pair is gone through.
+async function runPairs(run, { groupId, group, aiConfig, pairs }) {
+  try {
     // Clear previous non-match comparisons for this group
     await pool.query(
       `DELETE FROM comparisons WHERE group_id = $1
@@ -346,16 +391,9 @@ router.post('/group/:groupId/compare', authenticate, requireEncryption, requireR
     };
 
     // Compare all pairs
-    const newMatches = [];
-    const allResults = [];
-    let errors = 0;
-    for (let i = 0; i < submitted.length; i++) {
-      for (let j = i + 1; j < submitted.length; j++) {
-        const a = submitted[i];
-        const b = submitted[j];
-
-        if (a.central_user_id === b.central_user_id) continue;
-
+    let aiCalls = 0;
+    for (const [a, b] of pairs) {
+      try {
         const { rows: existingMatch } = await pool.query(
           `SELECT id FROM vault_matches
            WHERE (secret_a_id = $1 AND secret_b_id = $2) OR (secret_a_id = $2 AND secret_b_id = $1)`,
@@ -368,7 +406,7 @@ router.post('/group/:groupId/compare', authenticate, requireEncryption, requireR
         let outcome;
         try {
           // Add a small delay between calls to help with rate limits
-          if (allResults.length > 0 || errors > 0) await sleep(500);
+          if (aiCalls++ > 0) await sleep(500);
 
           const result = await compareSecrets(aiConfig, a.content, b.content, group.ai_prompt, group.room_config);
 
@@ -390,7 +428,6 @@ router.post('/group/:groupId/compare', authenticate, requireEncryption, requireR
           }
         } catch (aiErr) {
           console.error('AI comparison failed:', describeAiError(aiErr));
-          errors++;
 
           let userMsg = FAILED_SUMMARY;
           if (aiErr.message.includes('429') || aiErr.message.toLowerCase().includes('quota')) {
@@ -402,25 +439,21 @@ router.post('/group/:groupId/compare', authenticate, requireEncryption, requireR
         }
 
         const saved = await recordPair(groupId, a, b, outcome);
-        if (!saved || outcome.failed) continue;
-        allResults.push({ matched: outcome.matched, user_summary: outcome.summary });
-        // The room admin who runs this is usually not one of the pair: send no
-        // content, reasoning or decoy lists. The two members read their vault from
-        // GET /group/:groupId.
-        if (saved.vaultId) newMatches.push({ id: saved.vaultId });
+        if (!saved) continue;
+        if (outcome.failed) run.errors++;
+        else if (saved.vaultId) run.matches.push(saved.vaultId);
+      } finally {
+        run.done++;
       }
     }
-
-    res.json({ 
-      matches: newMatches, 
-      results: allResults, 
-      compared: submitted.length,
-      errors: errors > 0 ? errors : undefined
-    });
+    run.status = 'done';
   } catch (err) {
-    serverError(req, res, err);
+    run.status = 'failed';
+    console.error(`[compare] the run in group ${groupId} stopped after ${run.done} of ${run.pairs} pairs:`, err);
+  } finally {
+    run.finishedAt = new Date().toISOString();
   }
-}));
+}
 
 // Delete a secret (only your own, and only if not matched)
 router.delete('/:id', authenticate, async (req, res) => {

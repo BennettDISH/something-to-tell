@@ -36,6 +36,32 @@ function recordFailedJoin(ip, now = Date.now()) {
   else entry.count++;
 }
 
+// Only a room's admin can run its comparisons, change its rules or delete it, so a room is never
+// left without one: when the admin leaves, the member who has been in the room longest takes
+// over, and someone who joins a room everyone has left gets it (config/db.js does the same at
+// boot for rooms stranded before this). `fn` runs in a transaction that holds the room's row,
+// so a leave and a join can't cross and leave nobody in charge.
+async function inRoom(groupId, fn) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT id FROM groups WHERE id = $1 FOR UPDATE', [groupId]);
+    await fn(client);
+    await client.query(
+      `UPDATE group_members SET role = 'admin'
+       WHERE id = (SELECT id FROM group_members WHERE group_id = $1 ORDER BY joined_at, id LIMIT 1)
+         AND NOT EXISTS (SELECT 1 FROM group_members WHERE group_id = $1 AND role = 'admin')`,
+      [groupId]
+    );
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 // List groups the user belongs to
 router.get('/', authenticate, async (req, res) => {
   try {
@@ -117,10 +143,10 @@ router.post('/join', authenticate, async (req, res) => {
     );
     if (existing[0]) return res.json({ group, message: 'Already a member' });
 
-    await pool.query(
+    await inRoom(group.id, (client) => client.query(
       'INSERT INTO group_members (group_id, central_user_id) VALUES ($1,$2)',
       [group.id, req.user.central_user_id]
-    );
+    ));
     res.status(201).json({ group });
   } catch (err) {
     serverError(req, res, err);
@@ -148,13 +174,13 @@ router.put('/:id', authenticate, async (req, res) => {
   }
 });
 
-// Leave group
+// Leave group. A room admin who leaves hands the room to the member who has been in it longest.
 router.delete('/:id/leave', authenticate, async (req, res) => {
   try {
-    await pool.query(
+    await inRoom(req.params.id, (client) => client.query(
       'DELETE FROM group_members WHERE group_id = $1 AND central_user_id = $2',
       [req.params.id, req.user.central_user_id]
-    );
+    ));
     res.json({ message: 'Left group' });
   } catch (err) {
     serverError(req, res, err);

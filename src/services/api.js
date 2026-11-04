@@ -39,8 +39,10 @@ export const submitSecret = (id) =>
   request(`/api/secrets/${id}/submit`, { method: 'PATCH' });
 export const unsubmitSecret = (id) =>
   request(`/api/secrets/${id}/unsubmit`, { method: 'PATCH' });
+// Starts a run (202 { run }); it goes on in the background. getCompareRun follows it.
 export const triggerCompare = (groupId) =>
   request(`/api/secrets/group/${groupId}/compare`, { method: 'POST' });
+export const getCompareRun = (groupId) => request(`/api/secrets/group/${groupId}/compare`);
 export const deleteSecret = (id) =>
   request(`/api/secrets/${id}`, { method: 'DELETE' });
 

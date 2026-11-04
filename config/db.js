@@ -108,6 +108,14 @@ export async function initDb() {
     CREATE INDEX IF NOT EXISTS secrets_group_id_idx ON secrets(group_id);
     CREATE INDEX IF NOT EXISTS comparisons_group_id_idx ON comparisons(group_id);
     CREATE INDEX IF NOT EXISTS vault_matches_group_id_idx ON vault_matches(group_id);
+
+    -- A room whose admin left before leaving handed the room on (routes/groups.js) has nobody
+    -- who can run it: the member who has been there longest takes over, as on a leave now.
+    UPDATE group_members SET role = 'admin' WHERE id IN (
+      SELECT DISTINCT ON (group_id) id FROM group_members m
+      WHERE NOT EXISTS (SELECT 1 FROM group_members a WHERE a.group_id = m.group_id AND a.role = 'admin')
+      ORDER BY group_id, joined_at, id
+    );
   `);
 
   await warnIfStoredRowsUnreadable();

@@ -1,12 +1,25 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
-import { getGroup, updateGroup, getGroupSecrets, addSecret, submitSecret, unsubmitSecret, triggerCompare, deleteSecret, deleteGroup, leaveGroup } from '../services/api';
+import { getGroup, updateGroup, getGroupSecrets, addSecret, submitSecret, unsubmitSecret, triggerCompare, getCompareRun, deleteSecret, deleteGroup, leaveGroup } from '../services/api';
 import { FAILED_SUMMARY, QUOTA_SUMMARY } from '../../services/summaries.js';
 
 // A pair the AI couldn't judge. Members get no confidence number or reasoning, only the fixed
 // summary, and a failed pair's is one of these two sentences.
 const failedPair = (c) => !c.matched && [FAILED_SUMMARY, QUOTA_SUMMARY].includes(c.user_summary);
+
+// A comparison run goes on on the server after RUN COMPARISON answers; the page asks how it's
+// doing this often, and gives up after this many failed asks in a row.
+const RUN_POLL_MS = 2000;
+const RUN_POLL_MISSES = 5;
+const STOPPED_PARTWAY = 'The comparison stopped partway through. What it found so far is saved; run it again for the rest.';
+
+function runMessage(run) {
+  let msg = `Compared ${run.compared} secrets.`;
+  msg += run.matches.length > 0 ? ` ${run.matches.length} match found!` : ' No matches found.';
+  if (run.errors) msg += ` (${run.errors} AI failures logged)`;
+  return msg;
+}
 
 const PURPOSES = [
   { value: 'fun', label: 'Fun & Games', icon: '\u{1F389}', description: 'Lighthearted, silly, embarrassing confessions — keep it playful' },
@@ -346,12 +359,74 @@ export default function GroupView() {
   const [success, setSuccess] = useState('');
   const [loading, setLoading] = useState(true);
   const [comparing, setComparing] = useState(false);
+  const [runProgress, setRunProgress] = useState(null);
+  // Each run the page follows gets a number; a poll for an older one (another room, or a page
+  // that has gone) stops instead of going on.
+  const following = useRef(0);
+  const pollTimer = useRef(null);
 
   const [showRulesModal, setShowRulesModal] = useState(false);
 
   const isGroupAdmin = group?.members?.find(
     (m) => m.central_user_id === user.central_user_id && m.role === 'admin'
   );
+
+  const stopFollowing = () => {
+    following.current++;
+    clearTimeout(pollTimer.current);
+  };
+
+  // Ask after the run every few seconds until it ends, then say how it went and reload.
+  const followRun = (run) => {
+    stopFollowing();
+    const mine = following.current;
+    setComparing(true);
+    setRunProgress(run);
+    let misses = 0;
+    const tick = async () => {
+      let latest;
+      try {
+        ({ run: latest } = await getCompareRun(id));
+        misses = 0;
+      } catch (err) {
+        if (following.current !== mine) return;
+        if (++misses < RUN_POLL_MISSES) { pollTimer.current = setTimeout(tick, RUN_POLL_MS); return; }
+        setComparing(false);
+        setRunProgress(null);
+        setError(err.message);
+        return;
+      }
+      if (following.current !== mine) return;
+      if (latest?.status === 'running') {
+        setRunProgress(latest);
+        pollTimer.current = setTimeout(tick, RUN_POLL_MS);
+        return;
+      }
+      setComparing(false);
+      setRunProgress(null);
+      // 'failed', or no run at all (the server restarted while it was going): stopped partway.
+      if (latest?.status === 'done') setSuccess(runMessage(latest));
+      else setError(STOPPED_PARTWAY);
+      await load();
+    };
+    pollTimer.current = setTimeout(tick, RUN_POLL_MS);
+  };
+
+  // A run started earlier, or in another tab, is picked up when the room admin opens the room.
+  useEffect(() => {
+    if (!isGroupAdmin) return undefined;
+    let cancelled = false;
+    getCompareRun(id)
+      .then(({ run }) => { if (!cancelled && run?.status === 'running') followRun(run); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [id, Boolean(isGroupAdmin)]);
+
+  useEffect(() => () => {
+    stopFollowing();
+    setComparing(false);
+    setRunProgress(null);
+  }, [id]);
 
   const handleDeleteGroup = async () => {
     if (!window.confirm('CRITICAL: Are you sure you want to PERMANENTLY delete this vault and all secrets within? This cannot be undone.')) return;
@@ -428,21 +503,10 @@ export default function GroupView() {
     setComparing(true);
     setError(''); setSuccess('');
     try {
-      const data = await triggerCompare(id);
-      let msg = `Compared ${data.compared} secrets.`;
-      if (data.matches.length > 0) {
-        msg += ` ${data.matches.length} match found!`;
-      } else {
-        msg += ` No matches found.`;
-      }
-      if (data.errors) {
-        msg += ` (${data.errors} AI failures logged)`;
-      }
-      setSuccess(msg);
-      await load();
+      const { run } = await triggerCompare(id);
+      followRun(run);
     } catch (err) {
       setError(err.message);
-    } finally {
       setComparing(false);
     }
   };
@@ -502,8 +566,14 @@ export default function GroupView() {
                     disabled={comparing || !submittedStats || submittedStats.submitted_count < 2}
                     onClick={handleCompare}
                   >
-                    {comparing ? 'ANALYZING...' : 'RUN COMPARISON'}
+                    {!comparing ? 'RUN COMPARISON'
+                      : runProgress?.pairs ? `ANALYZING... ${runProgress.done}/${runProgress.pairs}` : 'ANALYZING...'}
                   </button>
+                  {comparing && (
+                    <div style={{ fontSize: '0.7rem', color: '#8888a0', marginTop: '0.4rem', textAlign: 'center' }} aria-live="polite">
+                      It keeps going if you leave this page.
+                    </div>
+                  )}
                 </div>
 
                 {user.is_admin && (

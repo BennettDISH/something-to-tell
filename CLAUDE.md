@@ -20,13 +20,15 @@ Admin: /admin, Waypoint id 1 only (ADMIN_CENTRAL_USER_IDS=1). Files: `middleware
 
 - `npm test` — runs one file at a time (`--test-concurrency=1`, 180 s per test): every file starts its own PGlite and server, and side by side on a busy machine a file timed out. The first database of a run is dumped to `node_modules/.cache/pglite-<version>.tar` and every later one loads that dump (`test/helpers.js`), which roughly halves the suite's CPU: about 45 s on this machine, against the push check's 120 s limit. `test/api.test.js` (auth, groups, secrets and AI keys encrypted at rest, a full comparison
   that opens a vault), `test/privacy.test.js` (what runs, vaults and leavers expose to other members),
-  `test/admin.test.js` (the /admin gate, no AI key in any admin answer), `test/security.test.js` (the fleet's checks from `fleet-kit/test/security`, a dev dependency vendored for this file alone, on the real routes in-process; then who can read whose secret, on every GET the app has), `test/return-path.test.js` (sign-in comes back to the page asked for),
+  `test/admin.test.js` (the /admin gate, no AI key in any admin answer), `test/compare-runs.test.js`
+  (a run answers 202 and goes on in the background, one per room, a run stopped partway),
+  `test/room-admin.test.js` (the admin role handed on at a leave, a join and boot), `test/security.test.js` (the fleet's checks from `fleet-kit/test/security`, a dev dependency vendored for this file alone, on the real routes in-process; then who can read whose secret, on every GET the app has), `test/return-path.test.js` (sign-in comes back to the page asked for),
   `test/health.test.js` (the health route, with a failing database), `test/a11y.test.js` (page language, zoomable viewport, one `<main>`),
   `test/limits.test.js` (secret size and submit caps), `test/sign-in-limits.test.js` (per-IP login
   limits; Waypoint caps its proxy routes per calling address, this server's), `test/sso.test.js` (guests
   refused), `test/backfill.test.js` (plaintext rows encrypted
   at the next boot) and `test/encryption-key.test.js` (a missing or wrong key). `test/helpers.js`
-  spawns the real `server.js` against PGlite on the Postgres wire protocol, with stand-in Waypoint (code exchange; it can also send a guest, to prove the app refuses one) and OpenAI (via `OPENAI_BASE_URL`). PGlite runs one transaction at a time.
+  spawns the real `server.js` against PGlite on the Postgres wire protocol, with stand-in Waypoint (code exchange; it can also send a guest, to prove the app refuses one) and OpenAI (via `OPENAI_BASE_URL`). PGlite runs one transaction at a time. `compareAndWait(as, groupId)` / `runEnded(as, groupId)` start a run and follow it to its end, as the page does.
 
 Headers, errors and logs: `middleware/securityHeaders.js` sets a Content-Security-Policy (own scripts, the bug widget, the Inter and JetBrains Mono fonts from Google Fonts; a new outside source needs adding there) and `strict-origin-when-cross-origin`. A route that fails for a reason of ours answers 500 "Something went wrong" through `serverError(req, res, err)` in `middleware/errors.js`, which logs the real error with the request id and never sends `err.message` (it can hold SQL or a provider's answer); a 4xx still says what was wrong. The only messages passed on are ones marked `err.expose`: Waypoint's own refusals (`config/sso.js`, a 4xx from it, e.g. "Invalid credentials") at sign-in, and the "re-save your AI key" sentence; the AI key test says only the provider's status code. Waypoint calls give up after 10 s. `authenticate` answers 401 only for a bad token or a missing profile (the client drops its token only on a 401); a database error there is a 500. Any `/api` path no router answers is a JSON 404, a body that will not parse a JSON 400 (413 over the limit). Every `/api` answer is `Cache-Control: no-store`. `middleware/requestLog.js` logs one line per request with an id (`X-Request-Id`): method, path, status, time, never a query string, body, header or cookie; `/health` is skipped. Node 22 (`engines`); `.npmrc` has `include=dev` so a `NODE_ENV=production` build still installs Vite. Tests: `test/fleet-patterns.test.js`. Its Waypoint button and Switch account wait for the move to cookie sessions.
 
@@ -43,9 +45,9 @@ middleware/rateLimit.js   # Per-IP limiter on sign-in: 10 logins or registration
 services/aiService.js     # AI comparison + obfuscation generation
 services/summaries.js     # Fixed comparison summaries members read (never AI-written)
 routes/auth.js            # SSO callback, register, login (all refuse guests), profile
-routes/groups.js          # Group CRUD + join/leave
+routes/groups.js          # Group CRUD + join/leave (the admin role is handed on, never lost)
 routes/health.js          # GET /health: SELECT 1 with a 3 s limit; 200, or 503 without database text; no-store
-routes/secrets.js         # Secret submission, admin-run comparison
+routes/secrets.js         # Secret submission, admin-run comparison (a background run the page polls)
 routes/ai.js              # User AI config management
 routes/admin.js           # Site admin (/admin): status line, all groups with their secrets and logs
 src/                      # React frontend (App.jsx wraps the routed page in one `<main id="main">`; `test/a11y.test.js` checks it)
@@ -53,7 +55,11 @@ src/                      # React frontend (App.jsx wraps the routed page in one
 
 ## Key Flows
 1. Room admin sets AI provider + API key in Settings — only the admin's key is ever used
-2. User creates/joins a group, shares join code. New codes are 16 hex characters; rooms
+2. User creates/joins a group, shares join code. A room always has an admin (`inRoom` in
+   `routes/groups.js`): when the admin leaves, the member who joined first takes over; the
+   first to join a room everyone has left gets it; `initDb()` hands on rooms stranded before
+   this at boot. The page shows the admin DELETE VAULT and no LEAVE button; the leave route
+   takes anyone. New codes are 16 hex characters; rooms
    from before have 8-character codes, which still work. Ten wrong codes from one client IP
    within 15 minutes shut that IP out of joining (429) until the window ends — in-process,
    and it relies on `trust proxy` (one hop, Railway's) in `server.js` for real client IPs.
@@ -68,12 +74,20 @@ src/                      # React frontend (App.jsx wraps the routed page in one
    the room admin's AI key).
 5. Room admin hits RUN COMPARISON (`POST /api/secrets/group/:groupId/compare`, 403 for
    non-admins) — the backend compares every cross-member pair of submitted secrets using
-   the **admin's** AI key, not the submitters'. Only current members' secrets take part;
+   the **admin's** AI key, not the submitters'. A run is one AI call per pair, half a second
+   apart (ten members with ten secrets each is 4,500 calls), so the POST checks the AI key and
+   the two-secret minimum, answers 202 `{ run }`, and the run goes on in the background
+   (`runPairs`). The room admin's page polls `GET /api/secrets/group/:groupId/compare`
+   (room admin only, `{ run }` or `{ run: null }`) every 2 s for `status` ('running', 'done',
+   'failed'), `done`/`pairs`, match ids and `errors`, and picks a running run back up when the
+   room is opened again. One run per room (409), keyed by the room's stored id. Runs and their
+   state are in-process: a restart ends a run partway, what it wrote stays, the page says it
+   stopped, and the next run does the pairs it didn't get to. Only current members' secrets take part;
    someone who left keeps theirs out. A secret unsubmitted, deleted or left behind while
    the run is going is skipped: each pair is re-checked before its AI call and again,
    rows locked, in the transaction that writes its result and opens its vault. Submit,
    unsubmit and delete answer 409 if the secret changed under them (a run matched it).
-   The response carries counts and match ids only.
+   The run's state carries counts and match ids only.
 6. If AI says match (confidence >= 0.6), vault opens — both secrets revealed, padded
    with AI-generated decoys when the room's `deniability` is above 0, shown directly
    when it is 0. The AI's raw reasoning quotes both secrets, so a vault with decoys

@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import jwt from 'jsonwebtoken';
-import { startPostgres, startWaypoint, startOpenAI, CLIENT_ID, CLIENT_SECRET, JWT_SECRET } from './helpers.js';
+import { startPostgres, startWaypoint, startOpenAI, runEnded, compareAndWait, CLIENT_ID, CLIENT_SECRET, JWT_SECRET } from './helpers.js';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIST = path.join(ROOT, 'dist', 'index.html');
@@ -211,10 +211,11 @@ test("no route shows one member another member's secret, the room admin's includ
   const matched = [await write(mia, room, 'An alpha secret of Mia'), await write(noah, room, 'An alpha secret of Noah')];
   const unmatched = await write(tess, room, 'Tess told nobody about the dent');
 
-  const run = await roomAdmin.as('POST', `/api/secrets/group/${room.id}/compare`);
-  assert.equal(run.status, 200);
-  assert.equal(run.json.matches.length, 1);
-  for (const { content } of [adminsOwn, sealed, ...matched, unmatched]) assert.ok(!run.body.includes(content), 'the run answered a secret');
+  const run = await compareAndWait(roomAdmin.as, room.id);
+  assert.equal(run.status, 202);
+  assert.equal(run.body.matches.length, 1);
+  const said = run.start.body + JSON.stringify(run.body);
+  for (const { content } of [adminsOwn, sealed, ...matched, unmatched]) assert.ok(!said.includes(content), 'the run answered a secret');
 
   const miaWords = matched[0].content;
   const noahWords = matched[1].content;
@@ -238,15 +239,18 @@ test("only the room admin touches a room's comparison run: nobody else sees that
   await write(noah, room, 'Noah is never late');
   const url = `/api/secrets/group/${room.id}/compare`;
 
-  const run = roomAdmin.as('POST', url);
+  assert.equal((await roomAdmin.as('POST', url)).status, 202);
   try {
     while (!openai.waiting()) await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal((await bob.as('POST', url)).status, 403, 'someone from another room, during a run');
     assert.equal((await noah.as('POST', url)).status, 403, 'a member, during a run');
+    assert.equal((await bob.as('GET', url)).status, 403, 'someone from another room, following it');
+    assert.equal((await noah.as('GET', url)).status, 403, 'a member, following it');
     assert.equal((await roomAdmin.as('POST', url)).status, 409, 'the room admin, a second time');
+    assert.equal((await roomAdmin.as('GET', url)).json.run.status, 'running');
   } finally {
     openai.release();
-    assert.equal((await run).status, 200);
+    assert.equal((await runEnded(roomAdmin.as, room.id)).status, 'done');
   }
 });
 
@@ -259,9 +263,9 @@ test("two vaults on one secret can't be laid side by side to pick out the real o
   await write(noah, room, 'freshdecoys: Noah has an alpha thing');
   await write(noah, room, 'freshdecoys: Noah has another alpha thing');
 
-  const run = await roomAdmin.as('POST', `/api/secrets/group/${room.id}/compare`);
-  assert.equal(run.status, 200);
-  assert.equal(run.json.matches.length, 2);
+  const run = await compareAndWait(roomAdmin.as, room.id);
+  assert.equal(run.status, 202);
+  assert.equal(run.body.matches.length, 2);
 
   const { json: { matches } } = await noah.as('GET', `/api/secrets/group/${room.id}`);
   const lists = matches.map((m) => (m.user_a_id === mia.user.central_user_id ? m.obfuscated_a : m.obfuscated_b));
