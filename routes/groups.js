@@ -40,13 +40,17 @@ function recordFailedJoin(ip, now = Date.now()) {
 // left without one: when the admin leaves, the member who has been in the room longest takes
 // over, and someone who joins a room everyone has left gets it (config/db.js does the same at
 // boot for rooms stranded before this). `fn` runs in a transaction that holds the room's row,
-// so a leave and a join can't cross and leave nobody in charge.
+// so a leave and a join can't cross and leave nobody in charge; `fn` returning false undoes
+// it all (and inRoom answers false).
 async function inRoom(groupId, fn) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
     await client.query('SELECT id FROM groups WHERE id = $1 FOR UPDATE', [groupId]);
-    await fn(client);
+    if ((await fn(client)) === false) {
+      await client.query('ROLLBACK');
+      return false;
+    }
     await client.query(
       `UPDATE group_members SET role = 'admin'
        WHERE id = (SELECT id FROM group_members WHERE group_id = $1 ORDER BY joined_at, id LIMIT 1)
@@ -54,6 +58,7 @@ async function inRoom(groupId, fn) {
       [groupId]
     );
     await client.query('COMMIT');
+    return true;
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
     throw err;
@@ -175,12 +180,30 @@ router.put('/:id', authenticate, async (req, res) => {
 });
 
 // Leave group. A room admin who leaves hands the room to the member who has been in it longest.
+// The last one out deletes the vault, with every secret in it, but only when the page asked
+// for that ({ deleteIfLast: true }, after saying so): if everyone else left after the page
+// said the room would pass to someone, the leave is undone and answers 409 instead.
 router.delete('/:id/leave', authenticate, async (req, res) => {
   try {
-    await inRoom(req.params.id, (client) => client.query(
-      'DELETE FROM group_members WHERE group_id = $1 AND central_user_id = $2',
-      [req.params.id, req.user.central_user_id]
-    ));
+    const groupId = req.params.id;
+    let deleted = false;
+    const left = await inRoom(groupId, async (client) => {
+      const { rowCount } = await client.query(
+        'DELETE FROM group_members WHERE group_id = $1 AND central_user_id = $2',
+        [groupId, req.user.central_user_id]
+      );
+      if (!rowCount) return true;
+      const { rows: [{ n }] } = await client.query('SELECT COUNT(*)::int AS n FROM group_members WHERE group_id = $1', [groupId]);
+      if (n > 0) return true;
+      if (req.body?.deleteIfLast !== true) return false;
+      await client.query('DELETE FROM groups WHERE id = $1', [groupId]);
+      deleted = true;
+      return true;
+    });
+    if (!left) {
+      return res.status(409).json({ error: 'Everyone else has left this vault, so leaving now would delete it. Reload the page to see it as it is.' });
+    }
+    if (deleted) return res.json({ message: 'Left group and deleted it', deleted: true });
     res.json({ message: 'Left group' });
   } catch (err) {
     serverError(req, res, err);

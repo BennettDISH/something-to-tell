@@ -444,6 +444,21 @@ export default function GroupView() {
     } catch (err) { setError(err.message); }
   };
 
+  // The room admin leaving: the room passes to the member who joined first (the server's rule;
+  // members come in join order), or, with nobody else here, the vault is deleted. The
+  // confirmation says which, and the server refuses the delete unless this page said so.
+  const handleAdminLeave = async () => {
+    const next = group.members.find((m) => m.central_user_id !== user.central_user_id);
+    const question = next
+      ? `Leave this vault? ${next.username} becomes its admin. Any secrets you've contributed will stay behind unless you delete them first.`
+      : 'You\'re the only one in this vault, so leaving deletes it, with every secret in it. This cannot be undone. Leave and delete it?';
+    if (!window.confirm(question)) return;
+    try {
+      await leaveGroup(id, { deleteIfLast: !next });
+      navigate('/');
+    } catch (err) { setError(err.message); }
+  };
+
   const load = async () => {
     try {
       const [groupData, secretsData] = await Promise.all([getGroup(id), getGroupSecrets(id)]);
@@ -586,8 +601,11 @@ export default function GroupView() {
                   </Link>
                 )}
 
-                <div style={{ marginTop: '2rem', borderTop: '1px solid rgba(255, 68, 68, 0.2)', paddingTop: '1rem' }}>
-                  <button className="btn btn--danger btn--full" style={{ padding: '6px', fontSize: '0.7rem' }} onClick={handleDeleteGroup}>
+                <div style={{ marginTop: '2rem', borderTop: '1px solid rgba(255, 68, 68, 0.2)', paddingTop: '1rem', display: 'flex', gap: '0.5rem' }}>
+                  <button className="btn btn--danger" style={{ flex: 1, padding: '6px', fontSize: '0.7rem' }} onClick={handleAdminLeave}>
+                    LEAVE VAULT
+                  </button>
+                  <button className="btn btn--danger" style={{ flex: 1, padding: '6px', fontSize: '0.7rem' }} onClick={handleDeleteGroup}>
                     DELETE VAULT
                   </button>
                 </div>

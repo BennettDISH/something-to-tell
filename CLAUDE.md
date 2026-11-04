@@ -22,7 +22,7 @@ Admin: /admin, Waypoint id 1 only (ADMIN_CENTRAL_USER_IDS=1). Files: `middleware
   that opens a vault), `test/privacy.test.js` (what runs, vaults and leavers expose to other members),
   `test/admin.test.js` (the /admin gate, no AI key in any admin answer), `test/compare-runs.test.js`
   (a run answers 202 and goes on in the background, one per room, a run stopped partway),
-  `test/room-admin.test.js` (the admin role handed on at a leave, a join and boot), `test/security.test.js` (the fleet's checks from `fleet-kit/test/security`, a dev dependency vendored for this file alone, on the real routes in-process; then who can read whose secret, on every GET the app has), `test/return-path.test.js` (sign-in comes back to the page asked for),
+  `test/room-admin.test.js` (the admin role handed on at a leave, a join and boot; the last one out deletes the vault only when asked), `test/security.test.js` (the fleet's checks from `fleet-kit/test/security`, a dev dependency vendored for this file alone, on the real routes in-process; then who can read whose secret, on every GET the app has), `test/return-path.test.js` (sign-in comes back to the page asked for),
   `test/health.test.js` (the health route, with a failing database), `test/a11y.test.js` (page language, zoomable viewport, one `<main>`),
   `test/limits.test.js` (secret size and submit caps), `test/sign-in-limits.test.js` (per-IP login
   limits; Waypoint caps its proxy routes per calling address, this server's), `test/sso.test.js` (guests
@@ -56,10 +56,12 @@ src/                      # React frontend (App.jsx wraps the routed page in one
 ## Key Flows
 1. Room admin sets AI provider + API key in Settings — only the admin's key is ever used
 2. User creates/joins a group, shares join code. A room always has an admin (`inRoom` in
-   `routes/groups.js`): when the admin leaves, the member who joined first takes over; the
-   first to join a room everyone has left gets it; `initDb()` hands on rooms stranded before
-   this at boot. The page shows the admin DELETE VAULT and no LEAVE button; the leave route
-   takes anyone. New codes are 16 hex characters; rooms
+   `routes/groups.js`): when the admin leaves (LEAVE VAULT beside DELETE VAULT, whose
+   confirmation names who takes over), the member who joined first takes over. The last one
+   out deletes the vault, and the leave route does that only with `{ deleteIfLast: true }`,
+   which the page sends after saying so; without it a last leave is undone with a 409. The
+   first to join a room emptied before this gets it; `initDb()` hands on rooms stranded before
+   this at boot. New codes are 16 hex characters; rooms
    from before have 8-character codes, which still work. Ten wrong codes from one client IP
    within 15 minutes shut that IP out of joining (429) until the window ends — in-process,
    and it relies on `trust proxy` (one hop, Railway's) in `server.js` for real client IPs.

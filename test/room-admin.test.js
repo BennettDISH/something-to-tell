@@ -1,6 +1,7 @@
 // A room always has an admin: only they can run its comparisons, change its rules or delete it.
-// When the admin leaves, the member who has been there longest takes over; a room everyone has
-// left goes to the next who joins; and rooms stranded before this are handed on at boot.
+// When the admin leaves, the member who has been there longest takes over; the last one out
+// deletes the vault, once the page has said so; a room emptied before this goes to the next who
+// joins; and rooms stranded before this are handed on at boot.
 import { it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { startApp, startPostgres, compareAndWait } from './helpers.js';
@@ -59,11 +60,40 @@ it('a member leaving leaves the admin as they were', async () => {
   assert.deepEqual(await roles(admin, group), [[admin.user.central_user_id, 'admin'], [bob.user.central_user_id, 'member']]);
 });
 
-it('a room its last member has left goes to the next who joins, and only to them', async () => {
+it('the last one out deletes the vault, but only when the page said it would', async () => {
   const { admin, group } = await roomWith(0);
-  assert.equal((await admin.as('DELETE', `/api/groups/${group.id}/leave`)).status, 200);
-  const { rows } = await db.query('SELECT * FROM group_members WHERE group_id = $1', [group.id]);
-  assert.equal(rows.length, 0);
+  const secretId = (await admin.as('POST', `/api/secrets/group/${group.id}`, { content: 'mine alone' })).body.secret.id;
+  const leave = (body) => admin.as('DELETE', `/api/groups/${group.id}/leave`, body);
+
+  // The page offered "becomes its admin" (everyone else left since): nothing happens.
+  const refused = await leave({ deleteIfLast: false });
+  assert.equal(refused.status, 409);
+  assert.match(refused.body.error, /would delete it/);
+  assert.equal((await leave()).status, 409, 'no word from the page at all');
+  assert.deepEqual(await roles(admin, group), [[admin.user.central_user_id, 'admin']]);
+
+  // The page said leaving deletes it.
+  const gone = await leave({ deleteIfLast: true });
+  assert.equal(gone.status, 200);
+  assert.equal(gone.body.deleted, true);
+  assert.equal((await db.query('SELECT 1 FROM groups WHERE id = $1', [group.id])).rows.length, 0);
+  assert.equal((await db.query('SELECT 1 FROM secrets WHERE id = $1', [secretId])).rows.length, 0);
+  assert.deepEqual((await admin.as('GET', '/api/groups')).body.groups.filter((g) => g.id === group.id), []);
+});
+
+it('a room admin who says "delete if last" with others still there only hands the room on', async () => {
+  const { admin, group, members: [ann] } = await roomWith(1);
+  const res = await admin.as('DELETE', `/api/groups/${group.id}/leave`, { deleteIfLast: true });
+  assert.equal(res.status, 200);
+  assert.ok(!res.body.deleted);
+  assert.deepEqual(await roles(ann, group), [[ann.user.central_user_id, 'admin']]);
+});
+
+it('a room everyone left before this goes to the next who joins, and only to them', async () => {
+  const { admin, group } = await roomWith(0);
+  // How the last one out used to leave a room: empty, and still there.
+  await db.query('DELETE FROM group_members WHERE group_id = $1', [group.id]);
+  assert.equal((await admin.as('GET', `/api/groups/${group.id}`)).status, 403);
 
   const [cat, dan] = [await app.user(), await app.user()];
   assert.equal((await cat.as('POST', '/api/groups/join', { code: group.join_code })).status, 201);

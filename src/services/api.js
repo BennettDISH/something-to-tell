@@ -25,8 +25,9 @@ export const deleteGroup = (id) =>
   request(`/api/groups/${id}`, { method: 'DELETE' });
 export const joinGroup = (code) =>
   request('/api/groups/join', { method: 'POST', body: JSON.stringify({ code }) });
-export const leaveGroup = (id) =>
-  request(`/api/groups/${id}/leave`, { method: 'DELETE' });
+// deleteIfLast: the page told the last one out that leaving deletes the vault (409 otherwise).
+export const leaveGroup = (id, { deleteIfLast = false } = {}) =>
+  request(`/api/groups/${id}/leave`, { method: 'DELETE', body: JSON.stringify({ deleteIfLast }) });
 
 // Secrets
 export const getGroupSecrets = (groupId) => request(`/api/secrets/group/${groupId}`);
