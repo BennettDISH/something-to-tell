@@ -2,6 +2,7 @@
 // secret is sent to the AI once per other member's secret, on the room admin's key.
 import { it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { startApp } from './helpers.js';
 
 let app;
@@ -13,7 +14,7 @@ async function memberOfNewRoom() {
   const member = await app.user();
   const group = (await admin.as('POST', '/api/groups', { name: 'Room' })).body.group;
   await member.as('POST', '/api/groups/join', { code: group.join_code });
-  return { member, add: (content) => member.as('POST', `/api/secrets/group/${group.id}`, { content }) };
+  return { member, group, add: (content) => member.as('POST', `/api/secrets/group/${group.id}`, { content }) };
 }
 
 it('a secret must be non-empty text of at most 2000 characters', async () => {
@@ -37,4 +38,17 @@ it('a member can have at most 10 secrets submitted in one room at a time', async
 
   assert.equal((await member.as('PATCH', `/api/secrets/${ids[0]}/unsubmit`)).status, 200);
   assert.equal((await member.as('PATCH', `/api/secrets/${ids[10]}/submit`)).status, 200);
+});
+
+it('the room page is told the submit limit, so it can say "N of 10 submitted" before it bites', async () => {
+  const { member, group, add } = await memberOfNewRoom();
+  const id = (await add('one')).body.secret.id;
+  assert.equal((await member.as('PATCH', `/api/secrets/${id}/submit`)).status, 200);
+  const res = await member.as('GET', `/api/secrets/group/${group.id}`);
+  assert.equal(res.status, 200);
+  assert.equal(res.body.submittedLimit, 10);
+  assert.equal(res.body.secrets.filter((s) => s.status === 'submitted').length, 1);
+  const page = fs.readFileSync(new URL('../src/pages/GroupView.jsx', import.meta.url), 'utf8');
+  assert.match(page, /Your Active Contributions · \{submittedCount\} of \{submittedLimit\} submitted/);
+  assert.match(page, /disabled=\{atSubmitLimit\}/);
 });

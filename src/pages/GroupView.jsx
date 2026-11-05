@@ -349,6 +349,7 @@ export default function GroupView() {
   const { user } = useAuth();
   const [group, setGroup] = useState(null);
   const [secrets, setSecrets] = useState([]);
+  const [submittedLimit, setSubmittedLimit] = useState(10);
   const [matches, setMatches] = useState([]);
   const [otherMembers, setOtherMembers] = useState([]);
   const [submittedStats, setSubmittedStats] = useState(null);
@@ -464,6 +465,7 @@ export default function GroupView() {
       const [groupData, secretsData] = await Promise.all([getGroup(id), getGroupSecrets(id)]);
       setGroup(groupData.group);
       setSecrets(secretsData.secrets);
+      if (secretsData.submittedLimit) setSubmittedLimit(secretsData.submittedLimit);
       setMatches(secretsData.matches);
       setOtherMembers(secretsData.otherMembers);
       setSubmittedStats(secretsData.submittedStats);
@@ -543,6 +545,9 @@ export default function GroupView() {
 
   if (loading) return <div className="loading">Loading...</div>;
   if (!group) return <div className="page"><div className="alert alert--error">Group not found</div></div>;
+
+  const submittedCount = secrets.filter((s) => s.status === 'submitted').length;
+  const atSubmitLimit = submittedCount >= submittedLimit;
 
   return (
     <div className="container">      {showRulesModal && (
@@ -729,7 +734,14 @@ export default function GroupView() {
           {/* MY CONTRIBUTIONS */}
           {secrets.length > 0 && (
             <section>
-              <div className="section-label">Your Active Contributions</div>
+              <div className="section-label">
+                Your Active Contributions · {submittedCount} of {submittedLimit} submitted
+              </div>
+              {atSubmitLimit && (
+                <p id="submit-limit-note" style={{ color: '#a0a0b8', fontSize: '0.85rem', margin: '0 0 0.75rem' }}>
+                  {submittedLimit} submitted is the most at once in a room. Unsubmit one to submit another.
+                </p>
+              )}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
                 {secrets.map((s) => (
                   <div key={s.id} className="glass-card card" style={{ marginBottom: 0, padding: '1rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -742,7 +754,8 @@ export default function GroupView() {
                     <div style={{ display: 'flex', gap: '0.5rem' }}>
                       {s.status === 'sealed' && (
                         <>
-                          <button className="btn btn--primary" style={{ padding: '6px 12px', fontSize: '0.75rem' }} onClick={() => handleSubmit(s.id)}>SUBMIT</button>
+                          <button className="btn btn--primary" style={{ padding: '6px 12px', fontSize: '0.75rem' }} onClick={() => handleSubmit(s.id)}
+                            disabled={atSubmitLimit} aria-describedby={atSubmitLimit ? 'submit-limit-note' : undefined}>SUBMIT</button>
                           <button className="btn btn--danger" style={{ padding: '6px 12px', fontSize: '0.75rem' }} onClick={() => handleDelete(s.id)}>DELETE</button>
                         </>
                       )}

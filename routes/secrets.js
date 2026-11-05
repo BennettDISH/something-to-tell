@@ -106,6 +106,8 @@ router.get('/group/:groupId', authenticate, async (req, res) => {
 
     res.json({
       secrets: mySecrets.map((r) => decryptFields(r, ['content'])),
+      // The page says "N of this submitted" before the next submit is refused.
+      submittedLimit: MAX_SUBMITTED_PER_MEMBER,
       matches: matches.map((r) => decryptFields(r, ['ai_reasoning', 'obfuscated_a', 'obfuscated_b'])),
       otherMembers: otherCounts,
       submittedStats: submittedStats,
